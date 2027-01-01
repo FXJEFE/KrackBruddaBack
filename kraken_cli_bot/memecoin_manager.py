@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Memecoin-Manager: run the paper memecoin bot from the command line. PAPER ONLY, like the sniper it controls.
+
+  python3 memecoin_manager.py setup            make the paper account (1,000 play dollars)
+  python3 memecoin_manager.py start            start the bot in the background. Add --minutes 60 to stop by itself
+  python3 memecoin_manager.py status           is it running, money, open trades, risk left today
+  python3 memecoin_manager.py market           price, spread and volume for every coin on the list
+  python3 memecoin_manager.py coins            show the list.  coins add MOODENG / coins remove TRUMP
+  python3 memecoin_manager.py pause | resume   no new trades / new trades again. Open trades keep their stops
+  python3 memecoin_manager.py close PEPE       sell one paper trade now.  close all
+  python3 memecoin_manager.py trades | log     finished trades / what the bot has been doing
+  python3 memecoin_manager.py report           results and verdict
+  python3 memecoin_manager.py intel            AutoSnipe trending list and which coins Kraken lists
+  python3 memecoin_manager.py intel refresh    fetch the trending list again
+  python3 memecoin_manager.py stop             stop the bot. Open paper trades stay open, and their stops are NOT watched
+
+Every order goes through meme_sniper.kraken(), which only lets market data and paper limit orders out.
+"""
+import argparse, json, os, subprocess, sys, time
+from pathlib import Path
+
+import meme_sniper as m
+import autosnipe_intel as intel
+
+ALIVE = 150     # seconds without a sign of life before the bot counts as stopped (one slow CLI call can take 96)
+
+
+class Manager(m.Sniper):
+    """The sniper, plus a coin list you can change, a sign of life, and requests from other windows."""
+
+    def __init__(s, cli=m.kraken, bot=False, **kw):
+        s.bot = bot
+        super().__init__(cli=s.beating(cli) if bot else cli, **kw)
+        s.db.execute("create table if not exists requests(coin primary key)"); s.db.commit()
+
+    # ---------- is the bot running? ----------
+
+    def file(s, name): return s.data / name
+
+    def beating(s, cli):
+        def call(*a):
+            s.beat(); return cli(*a)
+        return call
+
+    def beat(s):
+        tmp = s.file("alive.tmp"); tmp.write_text(json.dumps({"pid": os.getpid(), "t": s.now()})); os.replace(tmp, s.file("alive.json"))
+
+    def running(s):
+        """The bot's process number, or None. Goes by the sign of life, so it works the same on Mac, Windows and Linux."""
+        try: a = json.loads(s.file("alive.json").read_text())
+        except (OSError, ValueError): return None
+        return a["pid"] if s.now() - a["t"] < ALIVE else None
+
+    # ---------- the coin list ----------
+
+    def watch(s):
+        try: w = json.loads(s.file("coins.json").read_text())
+        except FileNotFoundError: w = {}
+        return set(w.get("add", [])), set(w.get("remove", []))
+
+    def coins(s):
+        add, remove = s.watch()
+        return [c for c in super().coins() if c not in remove] + sorted(c for c in add - set(super().coins()) if c in s.info)
+
+    def change(s, what, names):
+        add, remove = s.watch()
+        for c in (x.upper().removesuffix("/USD") for x in names):
+            if what == "remove":
+                if c not in s.coins(): s.say(f"{c} is not on the list"); continue
+                add.discard(c); remove.add(c); s.say(f"{c} removed. An open trade in it is still watched")
+            elif c in m.NOT_MEME: s.say(f"{c} is not a memecoin, left out")
+            elif c not in s.info: s.say(f"Kraken has no {c}/USD pair, left out")
+            else: remove.discard(c); add.add(c); s.say(f"{c} is on the list")
+            s.file("coins.json").write_text(json.dumps({"add": sorted(add), "remove": sorted(remove)}))
+
+    # ---------- the bot's own loop ----------
+
+    def step(s, act=True):
+        if s.bot and s.file("QUIT").exists(): s.note("-", "asked to stop"); raise KeyboardInterrupt
+        if act: s.requests()
+        return super().step(act)
+
+    def requests(s):
+        """Sell what another window asked for. Only one process ever places orders, so nothing is sold twice."""
+        asked = {x[0] for x in s.db.execute("select coin from requests")}
+        if not asked: return
+        mine = [t for t in s.open() if t["coin"] in asked]; tick = s.tickers(sorted({t["coin"] for t in mine})) if mine else {}
+        for t in mine:
+            if t["coin"] in tick: s.sell(t, float(tick[t["coin"]]["bid_price"]), "closed by hand")
+        left = {t["coin"] for t in s.open()}
+        for c in asked - left: s.db.execute("delete from requests where coin=?", (c,))
+        s.db.commit()
+
+    def work(s, minutes):
+        if s.running() not in (None, os.getpid()): raise m.CliError("the bot is already running")
+        s.file("QUIT").unlink(missing_ok=True); s.beat()
+        try: s.run(minutes)
+        finally: s.file("alive.json").unlink(missing_ok=True); s.file("QUIT").unlink(missing_ok=True)
+
+    # ---------- what you type ----------
+
+    def start(s, minutes=None, wait=20):
+        if s.running(): raise m.CliError("the bot is already running")
+        s.paper(); cmd = [sys.executable, str(Path(__file__).resolve()), "work", *(["--minutes", str(minutes)] if minutes else [])]
+        how = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+        with open(s.file("bot.log"), "a") as out:
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=dict(os.environ, SNIPER_DATA=str(s.data), PYTHONUNBUFFERED="1"), **how)
+        for _ in range(wait * 5):
+            if s.running(): s.say(f"Bot started on paper (process {p.pid}). It stops when this computer sleeps or shuts down"); return
+            if p.poll() is not None: break
+            time.sleep(.2)
+        raise m.CliError(f"the bot did not start. Look in {s.file('bot.log')}")
+
+    def stop(s, wait=ALIVE):
+        if not s.running(): s.say("The bot is not running"); return
+        s.file("QUIT").touch(); s.say("Asking the bot to finish what it is doing")
+        for _ in range(wait * 2):
+            if not s.running(): break
+            time.sleep(.5)
+        else: raise m.CliError("the bot has not stopped yet. Try status in a minute")
+        n = len(s.open()); s.say("Stopped" + (f". {n} paper trades are still open and nobody is watching their stops. Use: close all" if n else ""))
+
+    def pause(s, on):
+        if on: s.file("STOP").touch(); s.say("Paused. No new trades. Open trades keep their stops and targets"); return
+        s.file("STOP").unlink(missing_ok=True); s.say("New trades are still blocked by the bridge's kill switch" if m.KILL.exists() else "New trades are allowed again")
+
+    def close(s, coin):
+        names = {t["coin"] for t in s.open()}; want = names if coin.lower() == "all" else names & {coin.upper()}
+        if not want: s.say("No open trade to close"); return
+        for c in want: s.db.execute("insert or ignore into requests values(?)", (c,))
+        s.db.commit()
+        if s.running(): s.say(f"The bot will sell {', '.join(sorted(want))} at its next look"); return
+        s.paper(); s.pairs(); s.requests()
+
+    def status(s):
+        pid = s.running(); s.say(f"Bot      {'running (process ' + str(pid) + ')' if pid else 'not running'}, paper only" + (", PAUSED" if s.stopped() else ""))
+        s.paper(); s.pairs(); eq = s.equity(); op = s.open(); tick = s.tickers(sorted({t["coin"] for t in op})) if op else {}
+        risk, why = s.room(eq); start = s.db.execute("select equity from days where day=?", (s.day(),)).fetchone()[0]
+        s.say(f"Money    {eq:,.2f} play dollars, {eq - start:+,.2f} today"); s.say(f"Coins    {len(s.coins())} watched")
+        s.say("Next     " + (f"may risk ${risk:.2f} on a trade ({risk / eq:.2%})" + (", careful after losses" if why == "defensive" else "") if risk else f"no new trades: {why}"))
+        if not op: s.say("Trades   none open")
+        for t in op:
+            v = tick.get(t["coin"])
+            if not v: s.say(f"  {t['coin']:9} no price right now"); continue
+            bid = float(v["bid_price"]); net = t["qty"] * bid * (1 - s.r["fee"] - s.r["slip"]) - t["cost"]
+            s.say(f"  {t['coin']:9} bought {t['entry']:.6g}  now {bid:.6g}  stop {t['stop']:.6g}  target {t['target']:.6g}  {net:+.2f} dollars ({net / t['risk']:+.2f} R)")
+        if op and not pid: s.say("WARNING  trades are open and the bot is not running, so nobody is watching the stops")
+
+    def market(s):
+        s.pairs(); c = s.coins(); tick = s.tickers(c); rows = []; s.say(f"{'coin':9} {'price':>12} {'vs 24h avg':>11} {'spread':>8} {'traded 24h':>13}")
+        for x in c:
+            if x not in tick: continue
+            v = tick[x]; bid, ask, avg = float(v["bid_price"]), float(v["ask_price"]), float(v["vwap_24h"]); mid = (bid + ask) / 2
+            rows.append((float(v["volume_24h"]) * avg, x, mid, mid / avg - 1 if avg else 0, (ask - bid) / mid if mid else 0))
+        for usd, x, mid, move, spread in sorted(rows, reverse=True):
+            bad = " too thin to trade" if usd < s.r["vol_usd_new" if x in s.new else "vol_usd"] else " spread too wide" if spread > s.r["spread"] else ""
+            s.say(f"{x:9} {mid:12.6g} {move:+11.2%} {spread:8.2%} {usd:13,.0f}{bad}{'  NEW' if x in s.new else ''}")
+
+    def trades(s, n):
+        t = s.db.execute("select * from trades where closed is not null order by closed desc limit ?", (n,)).fetchall()
+        if not t: s.say("No finished trades yet")
+        for x in t: s.say(f"{time.strftime('%d %b %H:%M', time.localtime(x['closed']))}  {x['coin']:9} {x['pnl']:+8.2f} dollars  {x['r']:+.2f} R  {x['why']}")
+
+    def history(s, n):
+        for x in reversed(s.db.execute("select * from log order by t desc, rowid desc limit ?", (n,)).fetchall()): s.say(f"{time.strftime('%d %b %H:%M:%S', time.localtime(x['t']))}  {x['coin']:9} {x['what']}")
+
+    def intel_pairs(s):
+        try:
+            s.pairs(); return {c + "/USD": v for c, v in s.info.items()}
+        except m.CliError:
+            return intel.public_pairs()
+
+    def show_intel(s, refresh=False):
+        snap, err = intel.refresh(s.data, force=refresh, say=s.say) if refresh else intel.snapshot(s.data, say=s.say)
+        if err: s.say(err)
+        if not snap:
+            s.say("No trending intel yet. Try: intel refresh"); return
+        pairs = s.intel_pairs(); mapped = intel.map_to_kraken(snap.get("tokens") or [], pairs)
+        listed = [t for t in mapped if t.get("kraken_listed")]
+        age = int(s.now() - (snap.get("fetched_at") or 0))
+        s.say(f"AutoSnipe {snap.get('room')}  {len(mapped)} tokens  {len(listed)} on Kraken USD  cache {age}s old")
+        s.say(f"{'#':>3} {'sym':10} {'kraken':10} {'price':>12} {'vol':>10} {'liq':>10} {'holders':>8} {'mom5m':>7} flags")
+        for t in mapped:
+            flags = []
+            if t.get("chain_scam") not in (0, None, -1): flags.append("scam")
+            if t.get("mint_authority") not in (0, None): flags.append("mint")
+            if t.get("freeze_authority") not in (0, None): flags.append("freeze")
+            if t.get("has_social"): flags.append("social")
+            s.say(f"{t.get('rank') or 0:3} {(t.get('symbol') or '-'):10} {(t.get('kraken_pair') or '-'):10} {t.get('price') or 0:12.6g} {t.get('volume') or 0:10.4g} {t.get('liquidity') or 0:10.4g} {t.get('holders') or 0:8} {t.get('momentum') or 0:7.2f} {' '.join(flags)}")
+        if listed: s.say("Kraken: " + " ".join(t["symbol"] for t in listed))
+        else: s.say("None of the current trending tokens have a Kraken USD pair")
+
+
+def main(a=None):
+    p = argparse.ArgumentParser(description="Memecoin-Manager. Paper money only.", epilog=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("do", choices="setup start stop status market coins pause resume close trades log report scan work intel".split(), metavar="command")
+    p.add_argument("rest", nargs="*"); p.add_argument("--minutes", type=float); p.add_argument("--dollars", type=float, default=1000); p.add_argument("--last", type=int, default=20)
+    o = p.parse_args(a); s = Manager(bot=o.do == "work")
+    if o.do == "coins":
+        s.pairs()
+        if o.rest and (o.rest[0] not in ("add", "remove") or len(o.rest) < 2): p.error("use: coins, coins add NAME, or coins remove NAME")
+        if o.rest: s.change(o.rest[0], o.rest[1:])
+        s.say(f"{len(s.coins())} coins: {' '.join(s.coins())}")
+    elif o.do == "close":
+        if len(o.rest) != 1: p.error("use: close NAME, or close all")
+        s.close(o.rest[0])
+    elif o.do == "intel":
+        if o.rest not in ([], ["refresh"]): p.error("use: intel, or intel refresh")
+        s.show_intel(refresh=o.rest == ["refresh"])
+    elif o.rest: p.error(f"{o.do} takes no extra words")
+    elif o.do == "scan": s.paper(); s.pairs(); s.say(f"{s.step(act=False)} trades found. Nothing was placed")
+    else: {"setup": lambda: s.setup(o.dollars), "start": lambda: s.start(o.minutes), "stop": s.stop, "status": s.status, "market": s.market, "pause": lambda: s.pause(True), "resume": lambda: s.pause(False),
+           "trades": lambda: s.trades(o.last), "log": lambda: s.history(o.last), "report": s.report, "work": lambda: s.work(o.minutes)}[o.do]()
+    return 0
+
+
+if __name__ == "__main__":
+    try: sys.exit(main())
+    except m.CliError as e: print("Stopped:", e); sys.exit(1)
+    except KeyboardInterrupt: print("Stopped"); sys.exit(0)
