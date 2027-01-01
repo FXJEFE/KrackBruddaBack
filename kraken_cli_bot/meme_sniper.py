@@ -137,6 +137,9 @@ class Sniper:
             create table if not exists log(t real, coin, what)""")
         cols = {x[1] for x in s.db.execute("pragma table_info(trades)")}
         if "intel" not in cols: s.db.execute("alter table trades add column intel"); s.db.commit()
+        if "mode" not in cols: s.db.execute("alter table trades add column mode"); s.db.commit()
+        if "product" not in cols: s.db.execute("alter table trades add column product"); s.db.commit()
+        if "leverage" not in cols: s.db.execute("alter table trades add column leverage"); s.db.commit()
 
     def note(s, coin, what): s.db.execute("insert into log values(?,?,?)", (s.now(), coin, what)); s.db.commit(); s.say(time.strftime("%H:%M:%S", time.localtime(s.now())), coin.ljust(9), what)
     def open(s): return s.db.execute("select * from trades where closed is null").fetchall()
@@ -259,7 +262,7 @@ class Sniper:
         e, q, fee = float(o["price"]), float(o["volume"]), float(o["fee"]); move = e - p["ask"]; stop, target = p["stop"] + move, p["target"] + move
         risk = q * (e - stop) + fee + q * stop * (s.r["fee"] + s.r["slip"])
         blob = json.dumps(p.get("intel")) if p.get("intel") else None
-        s.db.execute("insert into trades(coin,kind,opened,qty,entry,cost,stop,target,risk,gap,intel) values(?,?,?,?,?,?,?,?,?,?,?)", (p["coin"], p["kind"], s.now(), q, e, q * e + fee, stop, target, risk, p["gap"], blob))
+        s.db.execute("insert into trades(coin,kind,opened,qty,entry,cost,stop,target,risk,gap,intel,mode,product,leverage) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (p["coin"], p["kind"], s.now(), q, e, q * e + fee, stop, target, risk, p["gap"], blob, "paper", "spot", 1))
         extra = ""
         if p.get("intel"):
             t = p["intel"]; extra = f"  intel rank {t.get('rank')} mom {t.get('momentum')} holders {t.get('holders')}"

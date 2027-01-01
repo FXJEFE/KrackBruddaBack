@@ -1,10 +1,47 @@
 # KrackBruddaBack
 
-This repository holds the FXJEFE research pipeline and the paper-only Kraken CLI memecoin bot.
+This repository holds the FXJEFE research pipeline and the Kraken memecoin bot. Paper and live modes are both supported.
 
-## Kraken CLI bot (paper only)
+## Kraken bot (paper and live)
 
-The bot lives in `kraken_cli_bot/`. It talks to the official `kraken` CLI through an allowlist that permits market data and paper limit orders. API keys are stripped from the child environment. There is no live trading mode.
+The bot lives in `kraken_cli_bot/`. Paper orders still go through the official `kraken` CLI allowlist: market data and paper limit orders only. The CLI child process never receives API keys.
+
+Live orders use Kraken Spot REST and Futures REST. Keys are loaded only from environment variables or an untracked `.env` file. Copy `.env.example` to `.env`. The repository is public: never commit keys and never paste them into logs.
+
+Spot key permissions: Query funds, Query orders, Create and modify orders. Do not grant Withdraw. Futures key: General API access, Withdrawal API off.
+
+```bash
+cd kraken_cli_bot
+cp ../.env.example ../.env    # then edit locally
+python3 memecoin_manager.py setup
+python3 memecoin_manager.py intel refresh
+python3 memecoin_manager.py products
+python3 memecoin_manager.py scan
+```
+
+`TRADE_MODE` is `paper`, `live`, or `both` (default `both`). Live orders stay in dry-run while `LIVE_DRY_RUN=1` (the default): spot orders are built with `validate=true` when keys exist, and futures orders are built but not sent. Set `LIVE_DRY_RUN=0` only when you intend to trade real money.
+
+Kraken's public futures demo host `demo-futures.kraken.com` is configurable with `KRAKEN_FUTURES_DEMO=1`. As of this writing that host returns the Kraken website HTML, and Kraken's support note says the self-service demo was decommissioned. Dry-run still builds and signs the request locally.
+
+### Products and leverage
+
+- Spot: unlevered USD pairs.
+- Spot margin: `AddOrder` with `leverage`, clamped to that pair's `leverage_buy` levels from AssetPairs. Those levels are far below 50x.
+- Perpetual futures: `PF_*USD` contracts. Max leverage is `1 / initialMargin` from the instrument, then clamped to `MAX_LEVERAGE` (default 50).
+- CFDs: Kraken does not document a CFD API. `CFD_ENABLED` stays off and the bot refuses CFD orders.
+
+When leverage is requested, the live engine prefers a perpetual if Kraken lists one, otherwise spot margin, otherwise spot.
+
+### Risk
+
+Live trading halts on the kill switch, the daily loss limit, or the loss-from-peak limit. Before a leveraged open it checks free margin, liquidation distance, and that the stop sits closer than liquidation. Exits are reduce-only. Size adapts to equity, stop distance, and available margin.
+
+```bash
+python3 memecoin_manager.py kill      # STOP + KILL_LIVE
+python3 memecoin_manager.py pause
+```
+
+Leveraged trading can lose the posted margin and more on spot margin. Dry-run and paper results are not proof of live results.
 
 ```bash
 cd kraken_cli_bot
@@ -14,7 +51,7 @@ python3 memecoin_manager.py intel
 python3 memecoin_manager.py scan
 ```
 
-Stop new trades with a `STOP` file in `data/meme_sniper`, or `python3 memecoin_manager.py pause`.
+Stop new trades with a `STOP` file in `data/meme_sniper`, `python3 memecoin_manager.py pause`, or `python3 memecoin_manager.py kill`.
 
 ### AutoSnipe trending intel
 

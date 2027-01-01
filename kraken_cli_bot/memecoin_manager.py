@@ -12,15 +12,19 @@
   python3 memecoin_manager.py report           results and verdict
   python3 memecoin_manager.py intel            AutoSnipe trending list and which coins Kraken lists
   python3 memecoin_manager.py intel refresh    fetch the trending list again
+  python3 memecoin_manager.py products         map watched coins to spot, margin, or perpetual
+  python3 memecoin_manager.py kill             halt paper and live trading at once
   python3 memecoin_manager.py stop             stop the bot. Open paper trades stay open, and their stops are NOT watched
 
-Every order goes through meme_sniper.kraken(), which only lets market data and paper limit orders out.
+Paper orders still go through meme_sniper.kraken(). Live orders use signed REST and stay dry-run until LIVE_DRY_RUN=0.
 """
 import argparse, json, os, subprocess, sys, time
 from pathlib import Path
 
 import meme_sniper as m
 import autosnipe_intel as intel
+import kraken_live as live
+import live_trader as lt
 
 ALIVE = 150     # seconds without a sign of life before the bot counts as stopped (one slow CLI call can take 96)
 
@@ -94,7 +98,24 @@ class Manager(m.Sniper):
     def work(s, minutes):
         if s.running() not in (None, os.getpid()): raise m.CliError("the bot is already running")
         s.file("QUIT").unlink(missing_ok=True); s.beat()
-        try: s.run(minutes)
+        mode = os.environ.get("TRADE_MODE", "both")
+        live_bot = lt.LiveTrader(s.data, s.say, s.now) if mode in ("live", "both") else None
+        try:
+            if mode == "live":
+                end = s.now() + minutes * 60 if minutes else float("inf")
+                s.pairs()
+                while s.now() < end:
+                    if s.file("QUIT").exists() or s.killed(): break
+                    live_bot.step(s.coins()); s.beat(); time.sleep(15)
+            else:
+                if live_bot:
+                    orig = s.step
+                    def both(act=True):
+                        n = orig(act)
+                        if act: live_bot.step(s.coins())
+                        return n
+                    s.step = both
+                s.run(minutes)
         finally: s.file("alive.json").unlink(missing_ok=True); s.file("QUIT").unlink(missing_ok=True)
 
     # ---------- what you type ----------
@@ -189,11 +210,33 @@ class Manager(m.Sniper):
             s.say(f"{t.get('rank') or 0:3} {(t.get('symbol') or '-'):10} {(t.get('kraken_pair') or '-'):10} {t.get('price') or 0:12.6g} {t.get('volume') or 0:10.4g} {t.get('liquidity') or 0:10.4g} {t.get('holders') or 0:8} {t.get('momentum') or 0:7.2f} {' '.join(flags)}")
         if listed: s.say("Kraken: " + " ".join(t["symbol"] for t in listed))
         else: s.say("None of the current trending tokens have a Kraken USD pair")
+        s.show_products([t["symbol"] for t in mapped if t.get("symbol")])
+
+    def show_products(s, coins=None):
+        live.load_dotenv()
+        try: pairs = live.asset_pairs()
+        except Exception as e: s.say(f"AssetPairs unavailable: {live.redact(e)}"); pairs = {}
+        try: instruments = live.futures_instruments()
+        except Exception as e: s.say(f"futures instruments unavailable: {live.redact(e)}"); instruments = []
+        try: names = coins or s.coins()
+        except Exception: names = coins or list(m.COINS)
+        s.say(f"{'coin':10} {'spot':12} {'margin':8} {'perp':16} {'perp max':8}")
+        for coin in names:
+            pick_spot = live.map_product(coin, pairs, instruments, leverage=1, prefer_perp=False)
+            pick_perp = live.perp_for(instruments, coin)
+            _, info = live.spot_pair_info(pairs, coin)
+            margin = max(info.get("leverage_buy") or [0]) if info else 0
+            s.say(f"{coin:10} {(pick_spot.get('symbol') or '-'):12} {margin or '-':8} {(pick_perp or {}).get('symbol') or '-':16} {(live.perp_max_leverage(pick_perp) if pick_perp else '-'):8}")
+        s.say(live.CFD_NOTE)
+
+    def kill(s):
+        s.file("STOP").touch(); s.file("KILL_LIVE").touch()
+        s.say("Kill switch on. Paper and live trading are halted.")
 
 
 def main(a=None):
-    p = argparse.ArgumentParser(description="Memecoin-Manager. Paper money only.", epilog=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("do", choices="setup start stop status market coins pause resume close trades log report scan work intel".split(), metavar="command")
+    p = argparse.ArgumentParser(description="Memecoin-Manager. Paper and live modes.", epilog=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("do", choices="setup start stop status market coins pause resume close trades log report scan work intel products kill".split(), metavar="command")
     p.add_argument("rest", nargs="*"); p.add_argument("--minutes", type=float); p.add_argument("--dollars", type=float, default=1000); p.add_argument("--last", type=int, default=20)
     o = p.parse_args(a); s = Manager(bot=o.do == "work")
     if o.do == "coins":
@@ -207,6 +250,12 @@ def main(a=None):
     elif o.do == "intel":
         if o.rest not in ([], ["refresh"]): p.error("use: intel, or intel refresh")
         s.show_intel(refresh=o.rest == ["refresh"])
+    elif o.do == "products":
+        try: s.pairs()
+        except m.CliError: pass
+        s.show_products()
+    elif o.do == "kill":
+        s.kill()
     elif o.rest: p.error(f"{o.do} takes no extra words")
     elif o.do == "scan": s.paper(); s.pairs(); s.say(f"{s.step(act=False)} trades found. Nothing was placed")
     else: {"setup": lambda: s.setup(o.dollars), "start": lambda: s.start(o.minutes), "stop": s.stop, "status": s.status, "market": s.market, "pause": lambda: s.pause(True), "resume": lambda: s.pause(False),
