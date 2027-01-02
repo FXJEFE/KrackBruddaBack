@@ -10,6 +10,8 @@ Live orders use Kraken Spot REST and Futures REST. Keys are loaded only from env
 
 Spot key permissions: Query funds, Query orders, Create and modify orders. Do not grant Withdraw. Futures key: General API access, Withdrawal API off.
 
+Futures credentials: the official Kraken CLI/MCP and the owner vault use `KRAKEN_FUTURES_API_KEY` and `KRAKEN_FUTURES_API_SECRET`. The bot prefers those names and still accepts `KRAKEN_FUTURES_KEY` and `KRAKEN_FUTURES_SECRET` when the `*_API_*` values are empty. Values are never logged.
+
 ```bash
 cd kraken_cli_bot
 cp ../.env.example ../.env    # then edit locally
@@ -79,6 +81,58 @@ INTEL_SCORE=1 INTEL_FILTER=1 python3 memecoin_manager.py scan
 ```
 
 Set `INTEL=0` to leave the watch list on the built-in coin list only.
+
+### Sentiment & whale signals
+
+`kraken_cli_bot/signals/` adds optional collectors for the memecoins the bot watches (FARTCOIN, PUMP, RAY, USELESS, WOJAK, CHILLHOUSE, AVA, ZEREBRO, and the rest of the watch list). A collector runs only when its credential or public endpoint is available. Missing data is **no signal**, not zero.
+
+```bash
+python3 memecoin_manager.py signals FARTCOIN
+python3 memecoin_manager.py signals scan
+python3 memecoin_manager.py signals eval
+```
+
+| Source | Keyless? | Env vars | Where to get them |
+|---|---|---|---|
+| 4chan `/biz/` JSON | yes | none | https://a.4cdn.org (read-only) |
+| DexScreener | yes | none | public `api.dexscreener.com` |
+| Kraken spot book/trades | yes | none | public Kraken REST |
+| Kraken futures funding/OI | yes | none | public futures tickers |
+| X recent search | no | `X_BEARER_TOKEN` | https://developer.x.com |
+| Reddit OAuth | no | `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET` | https://www.reddit.com/prefs/apps |
+| Telegram channels | no | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHANNEL_IDS` | BotFather; bot must already be in the channel |
+| Helius / Birdeye / RPC | no | `HELIUS_API_KEY`, `BIRDEYE_API_KEY`, `SOLANA_RPC_URL` | helius.dev, birdeye.so, or your RPC |
+| Whale Alert | no | `WHALE_ALERT_API_KEY` | https://whale-alert.io |
+| Wallet watchlist | file + RPC | `kraken_cli_bot/signals/wallet_watchlist.example.json` | copy to `data/meme_sniper/wallet_watchlist.json` |
+
+X features: mention velocity z-score, unique authors, author-quality weights, KOL hits (`X_KOL_WATCHLIST`), engagement ratio, bot/shill flags, lexicon+emoji sentiment. Forums use official/public APIs only, with rate limits. No login-wall scraping and no captcha bypass.
+
+Fusion writes `SentimentScore` and `WhaleFlowScore` with timestamps, confidence, and a source breakdown. Rows older than `SIGNALS_MAX_AGE_SEC` (default 14400, same pattern as `INTEL_MAX_AGE_SEC`) are dropped. A social spike plus whale distribution to exchanges sets a pump-and-dump **risk-off** flag.
+
+Paper mode may use fresh signals. Live mode writes a shadow log of what it would have done. Signals do **not** change live orders unless `SIGNALS_LIVE_ENABLED=1` **and** a validation report shows the signal beat baseline over `SIGNALS_VALIDATE_MIN_TRADES` paper trades (hit rate and expectancy). Default is off. Risk-off may only reduce or block live exposure.
+
+Legal/ToS: use official APIs, honour robots/ToS, stay inside each provider's rate limit, and do not republish feeds. This bot is a personal research tool.
+
+### Market-data features
+
+`kraken_cli_bot/features/` caches Kraken spot OHLC and futures candles at 1m/5m/15m/1h in sqlite, updates incrementally, and fills timestamp gaps with flat zero-volume bars. Lagged features include returns, log-returns, rolling mean/std, RSI, ATR, volume z-score, range, VWAP distance, and lagged sentiment/whale scores. Predictors at bar `i` use data through bar `i-1` only.
+
+GARCH(1,1) (`arch`) fits on a rolling window per symbol/timeframe and falls back to EWMA if the fit fails. The forecast feeds a vol regime, a size/leverage cap that can only shrink exposure, and stop distance. Fits are cached; `GARCH_REFIT_BARS` sets the cadence.
+
+### ML decision layer
+
+`kraken_cli_bot/ml/` trains a loss-averse ensemble on the feature store. Indicators use TA-Lib with a pandas/numpy fallback. Models: logistic baseline, XGBoost, LightGBM, CatBoost, and an optional Keras LSTM (skipped if TensorFlow is missing). Scalers fit inside each walk-forward fold only and persist with the model. Optuna TPE tunes on purged/embargoed walk-forward CV with no shuffling. Soft voting keeps only models that beat the baseline out of sample. Probabilities are calibrated on held-out folds.
+
+Labels are triple-barrier (TP/SL/time) with GARCH-scaled width. The objective prefers precision, expectancy, and drawdown over accuracy. The bot abstains unless calibrated ensemble confidence is at least 0.77 and every member is at least 0.70. Pump-dump, stale data, and high GARCH vol veto entries. Hard stops and loss limits stay in force. The model may open trades in paper/shadow only; live opens need `ML_LIVE_ENABLED=1` and a passing validation report. The model may always reduce or veto live exposure.
+
+```bash
+pip3 install -r requirements-bot.txt
+python3 memecoin_manager.py ml train PEPE
+python3 memecoin_manager.py ml eval
+python3 memecoin_manager.py ml predict PEPE
+```
+
+`scikit-learn` is pinned to 1.6.1.
 
 ## Tests
 

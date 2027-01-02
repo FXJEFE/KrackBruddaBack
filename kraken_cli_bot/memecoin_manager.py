@@ -13,6 +13,12 @@
   python3 memecoin_manager.py intel            AutoSnipe trending list and which coins Kraken lists
   python3 memecoin_manager.py intel refresh    fetch the trending list again
   python3 memecoin_manager.py products         map watched coins to spot, margin, or perpetual
+  python3 memecoin_manager.py signals FARTCOIN sentiment and whale scores for one coin
+  python3 memecoin_manager.py signals scan     scores for every watched coin
+  python3 memecoin_manager.py signals eval     IC and hit rate of journaled signals and features
+  python3 memecoin_manager.py ml train PEPE    train the loss-averse ensemble on cached bars
+  python3 memecoin_manager.py ml eval          OOS precision, expectancy, drawdown, abstain rate
+  python3 memecoin_manager.py ml predict PEPE  calibrated ensemble decision for one coin
   python3 memecoin_manager.py kill             halt paper and live trading at once
   python3 memecoin_manager.py stop             stop the bot. Open paper trades stay open, and their stops are NOT watched
 
@@ -247,10 +253,56 @@ class Manager(m.Sniper):
         s.file("STOP").touch(); s.file("KILL_LIVE").touch()
         s.say("Kill switch on. Paper and live trading are halted.")
 
+    def show_signals(s, rest):
+        from signals.engine import collect_symbol, scan_symbols
+        from signals.evaluate import eval_signals, print_report
+        from signals.gate import live_decision, load_paper_trades, validation_report
+        if rest == ["eval"]:
+            print_report(eval_signals(s.data)); return
+        if rest == ["scan"]:
+            try: s.pairs(); names = s.coins()
+            except Exception: names = list(m.COINS)
+            rows = scan_symbols(names, data=s.data, now=s.now())
+        elif len(rest) == 1:
+            rows = [collect_symbol(rest[0].upper().removesuffix("/USD"), data=s.data, now=s.now())]
+        else:
+            raise m.CliError("use: signals SYMBOL, signals scan, or signals eval")
+        report = validation_report(load_paper_trades(s.data / "sniper.sqlite"))
+        s.say(f"{'coin':10} {'sent':>7} {'whale':>7} {'conf':>6} {'risk':5} sources")
+        for row in rows:
+            sent = "na" if row.get("sentiment") is None else f"{row['sentiment']:+.2f}"
+            whale = "na" if row.get("whale") is None else f"{row['whale']:+.2f}"
+            src = ",".join((row.get("used_sentiment") or []) + (row.get("used_whale") or [])) or "none"
+            s.say(f"{row.get('symbol','?'):10} {sent:>7} {whale:>7} {row.get('confidence') or 0:6.2f} {'OFF' if row.get('risk_off') else '-':5} {src}")
+            gate = live_decision(row, report)
+            s.say(f"           live: {gate['action']} ({gate['reason']})")
+        s.say("Missing data is no signal, not a zero. Live orders stay unchanged unless SIGNALS_LIVE_ENABLED=1 and validation passes.")
+
+    def show_ml(s, rest):
+        from ml.train import eval_bundle, predict_symbol, print_eval, train_symbol
+        if not rest: raise m.CliError("use: ml train SYMBOL, ml eval, or ml predict SYMBOL")
+        if rest[0] == "train":
+            if len(rest) < 2: raise m.CliError("use: ml train SYMBOL")
+            try: s.pairs()
+            except Exception: pass
+            try:
+                from features.ohlcv import refresh
+                refresh(rest[1].upper(), "5m", "spot", data=s.data, now=s.now())
+            except Exception as e:
+                s.say(f"OHLCV refresh skipped: {e}")
+            train_symbol(rest[1].upper(), data=s.data, tune=os.environ.get("ML_TUNE", "1") != "0")
+            print_eval(eval_bundle(s.data)); return
+        if rest[0] == "eval":
+            print_eval(eval_bundle(s.data)); return
+        if rest[0] == "predict":
+            if len(rest) < 2: raise m.CliError("use: ml predict SYMBOL")
+            print_eval(predict_symbol(rest[1].upper(), data=s.data)); return
+        raise m.CliError("use: ml train SYMBOL, ml eval, or ml predict SYMBOL")
+
 
 def main(a=None):
     p = argparse.ArgumentParser(description="Memecoin-Manager. Paper and live modes.", epilog=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("do", choices="setup start stop status market coins pause resume close trades log report scan work intel products kill".split(), metavar="command")
+    p.add_argument("do", choices="setup start stop status market coins pause resume close trades log report scan work intel products signals ml kill".split(), metavar="command")
     p.add_argument("rest", nargs="*"); p.add_argument("--minutes", type=float); p.add_argument("--dollars", type=float, default=1000); p.add_argument("--last", type=int, default=20)
     o = p.parse_args(a); s = Manager(bot=o.do == "work")
     if o.do == "coins":
@@ -270,6 +322,10 @@ def main(a=None):
         s.show_products()
     elif o.do == "kill":
         s.kill()
+    elif o.do == "signals":
+        s.show_signals(o.rest)
+    elif o.do == "ml":
+        s.show_ml(o.rest)
     elif o.rest: p.error(f"{o.do} takes no extra words")
     elif o.do == "scan": s.paper(); s.pairs(); s.say(f"{s.step(act=False)} trades found. Nothing was placed")
     else: {"setup": lambda: s.setup(o.dollars), "start": lambda: s.start(o.minutes), "stop": s.stop, "status": s.status, "market": s.market, "pause": lambda: s.pause(True), "resume": lambda: s.pause(False),

@@ -16,6 +16,7 @@ import argparse, json, math, os, sqlite3, statistics, subprocess, sys, time, url
 from pathlib import Path
 
 import autosnipe_intel as intel
+from signals.config import features_enabled, signals_enabled
 
 HERE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("SNIPER_DATA", HERE.parent / "data" / "meme_sniper"))
@@ -132,6 +133,7 @@ class Sniper:
         s.k, s.now, s.check, s.rest, s.say, s.r = cli, now, check, rest, say, dict(RULES, **(rules or {}))
         s.data = Path(data or DATA); s.data.mkdir(parents=True, exist_ok=True); s.did = {}
         s.intel_load, s.intel, s.intel_err = intel_load, None, None
+        s.signals_load, s.fused, s.features = None, {}, {}
         s.db = sqlite3.connect(s.data / "sniper.sqlite"); s.db.row_factory = sqlite3.Row
         s.db.executescript("""create table if not exists trades(id integer primary key, coin, kind, opened real, qty real, entry real, cost real, stop real, target real, risk real,
             closed real, exit real, pnl real, r real, why, gap real); create table if not exists seen(pair primary key, first real); create table if not exists days(day primary key, equity real);
@@ -193,6 +195,34 @@ class Sniper:
     def intel_for(s, coin):
         if not s.intel: return None
         return (s.intel.get("by_symbol") or {}).get(coin)
+    def paper_signals_allowed(s):
+        return signals_enabled() and os.environ.get("TRADE_MODE", "both") != "live"
+    def paper_features_allowed(s):
+        return features_enabled() and os.environ.get("TRADE_MODE", "both") != "live"
+    def signal_for(s, coin):
+        if coin in s.fused: return s.fused[coin]
+        try:
+            if s.signals_load: fused = s.signals_load(coin)
+            else:
+                from signals.engine import collect_symbol
+                fused = collect_symbol(coin, data=s.data, now=s.now())
+        except Exception as e:
+            fused = {"symbol": coin, "missing": True, "sentiment": None, "whale": None, "risk_off": False, "error": str(e)}
+        s.fused[coin] = fused
+        return fused
+    def feature_for(s, coin):
+        if coin in s.features: return s.features[coin]
+        try:
+            from features.ohlcv import refresh
+            from features.store import build_row, save_row
+            snap = refresh(coin, "5m", "spot", data=s.data, now=s.now())
+            fused = s.fused.get(coin) or {}
+            row = build_row(coin, snap.get("bars") or [], "5m", data=s.data, now=s.now())
+            save_row(row, s.data)
+        except Exception:
+            row = None
+        s.features[coin] = row
+        return row
     def intel_coins(s):
         if not s.intel: return []
         out = []
@@ -257,6 +287,21 @@ class Sniper:
         if min(near("asks", lambda p: p <= ask * 1.005), near("bids", lambda p: p >= bid * .99)) < r["depth_x"] * qty * ask: return None, "order book too thin"
         cb = s.check(coin); gap = mid / cb - 1 if cb else None
         if gap is not None and abs(gap) > r["coinbase_gap"]: return None, f"Kraken and Coinbase disagree by {gap:+.1%}"
+        fused = s.signal_for(coin) if s.paper_signals_allowed() else None
+        if fused and fused.get("risk_off"):
+            return None, "risk-off: " + "; ".join(fused.get("risk_reasons") or ["pump-dump"])
+        feat = s.feature_for(coin) if s.paper_features_allowed() else None
+        if feat and feat.get("garch_regime") == "high" and os.environ.get("GARCH_BLOCK_HIGH", "0") == "1":
+            return None, "GARCH vol regime is high"
+        ml_note = None
+        if os.environ.get("ML", "0") == "1":
+            try:
+                from ml.decide import decide
+                ml_note = decide(feat, fused=fused, data=s.data)
+                if not ml_note.get("paper_may_open"):
+                    return None, "ml abstain: " + str(ml_note.get("reason"))
+            except Exception as e:
+                return None, "ml abstain: " + str(e)
         note = None
         if tip:
             note = {k: tip.get(k) for k in ("rank", "rank_index", "symbol", "name", "chain", "token_address", "price", "price_change_pct",
@@ -267,6 +312,16 @@ class Sniper:
             if tip.get("last_updated") is not None:
                 ts = intel.observed_at(tip, (s.intel or {}).get("fetched_at"))
                 note["token_age_sec"] = (s.now() - ts) if ts is not None else None
+        if fused or feat or ml_note:
+            note = dict(note or {})
+            if fused: note["signals"] = {k: fused.get(k) for k in ("sentiment", "whale", "confidence", "risk_off", "missing", "used_sentiment", "used_whale")}
+            if feat: note["features"] = {k: feat.get(k) for k in ("rsi", "atr", "garch_vol", "garch_regime", "garch_size_mult", "volume_z", "vwap_dist")}
+            if ml_note: note["ml"] = {k: ml_note.get(k) for k in ("take", "reason", "confidence")}
+        if feat and feat.get("garch_stop"):
+            stop = max(stop, ask - float(feat["garch_stop"])) if feat["garch_stop"] < ask else stop
+        if feat and feat.get("garch_size_mult"):
+            qty = math.floor(qty * float(feat["garch_size_mult"]) * step) / step
+            if qty < float(i["ordermin"]) or qty * ask < float(i["costmin"]): return None, "below Kraken's smallest order"
         return dict(coin=coin, kind="new listing" if new else "breakout", qty=qty, ask=ask, stop=stop, target=target, gap=gap, vol_x=f["vol_x"], places=int(i["pair_decimals"]), intel=note), None
 
     @staticmethod

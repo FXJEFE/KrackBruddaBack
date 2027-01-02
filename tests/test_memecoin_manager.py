@@ -3,6 +3,9 @@ import json, os, sys, tempfile, unittest
 from pathlib import Path
 os.environ["INTEL"] = "0"
 os.environ["TRADE_MODE"] = "paper"
+os.environ["SIGNALS"] = "0"
+os.environ["FEATURES"] = "0"
+os.environ["ML"] = "0"
 sys.path.insert(0, str(Path(__file__).resolve().parent)); from test_meme_sniper import Fake, UP, bars, T0, m
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "kraken_cli_bot"))
 import memecoin_manager as mm
