@@ -3,6 +3,9 @@ import os, re, sys, subprocess, tempfile, unittest
 from pathlib import Path
 os.environ["INTEL"] = "0"
 os.environ["TRADE_MODE"] = "paper"
+os.environ["SIGNALS"] = "0"
+os.environ["FEATURES"] = "0"
+os.environ["ML"] = "0"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "kraken_cli_bot")); import meme_sniper as m
 T0 = 1_800_000_000 // 300 * 300.
 

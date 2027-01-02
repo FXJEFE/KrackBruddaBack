@@ -1,0 +1,5 @@
+{
+  "wallets": [
+    {"address": "REPLACE_WITH_PUBLIC_SOLANA_ADDRESS", "label": "example-smart-money"}
+  ]
+}

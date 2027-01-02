@@ -1,0 +1,12 @@
+# Optional runtime for signals, features, and the ML decision layer.
+# Tests mock HTTP. scikit-learn is pinned.
+numpy>=1.26
+pandas>=2.0
+arch>=6.0
+scikit-learn==1.6.1
+xgboost
+lightgbm
+catboost
+optuna
+TA-Lib
+# tensorflow is optional; the LSTM model is skipped when it is missing.

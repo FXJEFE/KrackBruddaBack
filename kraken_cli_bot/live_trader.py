@@ -96,6 +96,8 @@ class LiveTrader:
             lev = live.clamp_leverage(s.leverage, pick["max_leverage"])
         elif pick["product"] == "margin":
             lev = live.clamp_leverage(s.leverage, pick.get("allowed") or [])
+        if plan.get("leverage_cap") is not None:
+            lev = min(lev, float(plan["leverage_cap"]))
         eq = s.available_margin()
         if eq is None: eq = 1000.0 if s.client.dry_run else 0.0
         start, peak = s.equity_peak(eq or 0)
@@ -103,6 +105,8 @@ class LiveTrader:
         if not ok:
             s.note(coin, f"live blocked: {info}"); return None
         qty = float(info)
+        if plan.get("size_mult") is not None:
+            qty *= float(plan["size_mult"])
         if pick["product"] == "perp":
             order = live.build_futures_order(pick["symbol"], "buy", qty, plan["ask"] * 1.004, leverage=lev)
             result = s.client.add_futures(order)
@@ -173,5 +177,65 @@ class LiveTrader:
             if not ok: continue
             plan = {"kind": "breakout", "ask": facts["price"], "stop": facts["price"] - 1.5 * facts["atr"],
                     "target": facts["price"] + 2.5 * facts["atr"], "gap": None, "intel": None}
+            shadow = s.shadow_decision(coin, plan)
+            if shadow.get("block"):
+                s.note(coin, "live blocked by safety control: " + shadow.get("reason", "risk-off"))
+                continue
+            if shadow.get("size_mult") is not None and shadow["size_mult"] < 1:
+                plan["size_mult"] = shadow["size_mult"]
+            if shadow.get("leverage_cap") is not None:
+                plan["leverage_cap"] = shadow["leverage_cap"]
             if s.place(coin, plan): found += 1
         return found
+
+    def shadow_decision(s, coin, plan):
+        """Record what signals/ML would have done. Live orders stay unchanged unless gates pass.
+
+        Risk-off and high GARCH vol may only reduce or block exposure.
+        """
+        from signals.gate import live_decision, load_paper_trades, validation_report
+        from signals.journal import connect, save_shadow
+        fused, feat, ml = None, None, None
+        try:
+            if os.environ.get("SIGNALS", "1") != "0":
+                from signals.engine import collect_symbol
+                fused = collect_symbol(coin, data=s.data, now=s.now())
+        except Exception as e:
+            fused = {"missing": True, "risk_off": False, "error": str(e)}
+        try:
+            if os.environ.get("FEATURES", "1") != "0":
+                from features.ohlcv import refresh
+                from features.store import build_row, save_row
+                snap = refresh(coin, "5m", "spot", data=s.data, now=s.now())
+                feat = build_row(coin, snap.get("bars") or [], "5m", data=s.data, now=s.now())
+                save_row(feat, s.data)
+        except Exception:
+            feat = None
+        try:
+            if os.environ.get("ML", "0") == "1":
+                from ml.decide import decide
+                ml = decide(feat, fused=fused, data=s.data)
+        except Exception as e:
+            ml = {"take": False, "reason": str(e), "live_may_open": False}
+        report = validation_report(load_paper_trades(s.data / "sniper.sqlite"))
+        gate = live_decision(fused, report)
+        size_mult, lev_cap, block, reason = 1.0, None, False, "shadow only"
+        if fused and fused.get("risk_off"):
+            block, reason = True, "risk-off"
+        if feat and feat.get("garch_regime") == "high":
+            size_mult = min(size_mult, float(feat.get("garch_size_mult") or 0.5))
+            lev_cap = max(1.0, float(s.leverage) * size_mult)
+            reason = "high GARCH vol; exposure reduced"
+        if ml and not ml.get("take"):
+            # Abstain may veto a live open. That reduces exposure.
+            block, reason = True, "ml abstain/veto: " + str(ml.get("reason"))
+        if gate.get("action") == "allow" and ml and ml.get("live_may_open"):
+            reason = "gates passed; live may use signals"
+        payload = {"fused": fused, "features": feat, "ml": ml, "gate": gate, "plan": plan}
+        try:
+            db = connect(s.data)
+            save_shadow(db, coin, "block" if block else "shadow", reason, payload, now=s.now())
+            db.close()
+        except Exception:
+            pass
+        return {"block": block, "reason": reason, "size_mult": size_mult, "leverage_cap": lev_cap, "gate": gate}

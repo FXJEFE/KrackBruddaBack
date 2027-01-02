@@ -37,10 +37,19 @@ def load_dotenv(path=None):
 
 def redact(text):
     out = str(text)
-    for k in ("KRAKEN_API_KEY", "KRAKEN_API_SECRET", "KRAKEN_FUTURES_KEY", "KRAKEN_FUTURES_SECRET"):
+    for k in ("KRAKEN_API_KEY", "KRAKEN_API_SECRET", "KRAKEN_FUTURES_KEY", "KRAKEN_FUTURES_SECRET",
+              "KRAKEN_FUTURES_API_KEY", "KRAKEN_FUTURES_API_SECRET"):
         val = os.environ.get(k)
         if val: out = out.replace(val, "[redacted]")
     return out
+
+
+def _first_env(*names):
+    """Return the first non-empty environment value. Names are tried in order."""
+    for name in names:
+        val = os.environ.get(name, "")
+        if val: return val
+    return ""
 
 
 def keys():
@@ -48,8 +57,10 @@ def keys():
     return {
         "spot_key": os.environ.get("KRAKEN_API_KEY", ""),
         "spot_secret": os.environ.get("KRAKEN_API_SECRET", ""),
-        "fut_key": os.environ.get("KRAKEN_FUTURES_KEY", ""),
-        "fut_secret": os.environ.get("KRAKEN_FUTURES_SECRET", ""),
+        # Official Kraken CLI/MCP and the owner vault use the *_API_* names.
+        # Older bot docs used KRAKEN_FUTURES_KEY / SECRET. Prefer *_API_*.
+        "fut_key": _first_env("KRAKEN_FUTURES_API_KEY", "KRAKEN_FUTURES_KEY"),
+        "fut_secret": _first_env("KRAKEN_FUTURES_API_SECRET", "KRAKEN_FUTURES_SECRET"),
     }
 
 
