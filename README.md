@@ -62,14 +62,18 @@ Each snapshot keeps symbol, name, chain, contract, price, volume, liquidity, mar
 The bot then:
 
 - maps symbols onto Kraken USD spot pairs from the CLI pair list (public Kraken AssetPairs if the CLI is missing);
-- adds listed trending coins to the watch list while the cache is inside `INTEL_TTL` (default 3600 seconds);
-- optionally boosts or filters breakouts when `INTEL_SCORE=1` (`INTEL_FILTER=1` skips coins that are not trending);
-- writes the intel that influenced a paper buy into the trade journal.
+- drops any token whose `last_updated` (or the snapshot time if that field is missing) is older than `INTEL_MAX_AGE_SEC` (default 14400, 4 hours) or more than 60 seconds in the future;
+- treats an empty list after that filter as missing intel: no trending signal, and a warning is logged. Missing intel is not a sell signal;
+- adds listed fresh trending coins to the paper watch list while the cache is inside `INTEL_TTL` (default 3600 seconds);
+- optionally boosts or filters paper breakouts when `INTEL_SCORE=1` (`INTEL_FILTER=1` skips coins that are not trending);
+- writes the intel and snapshot age that influenced a paper buy into the trade journal.
+
+Live trading ignores AutoSnipe completely: no watch-list additions, no score boost, no filter, and no symbol selection. With `TRADE_MODE=both`, the paper leg may still use fresh intel. `INTEL_LIVE_ENABLED` is hard-false and is not wired to the environment. Live intel would need a documented, authorized data-only API later.
 
 Fetches are cached on disk, limited to one live pull a minute, and fail soft if AutoSnipe is down. `robots.txt` is not published. AutoSnipe's terms allow viewing token data for personal use and forbid overloading or republishing the service, so this bot only reads the same feed the trending page uses.
 
 ```bash
-python3 memecoin_manager.py intel           # show the cached list and Kraken matches
+python3 memecoin_manager.py intel           # show the cached list, row ages, and Kraken matches
 python3 memecoin_manager.py intel refresh   # fetch again
 INTEL_SCORE=1 INTEL_FILTER=1 python3 memecoin_manager.py scan
 ```

@@ -36,6 +36,7 @@ RULES = dict(
     fee=.004, slip=.002, cost_x=2.0,                          # Kraken taker fee; the target must pay the costs twice over
     intel=0 if os.environ.get("INTEL") == "0" else 1, intel_score=1 if os.environ.get("INTEL_SCORE") == "1" else 0,
     intel_filter=1 if os.environ.get("INTEL_FILTER") == "1" else 0, intel_ttl=int(os.environ.get("INTEL_TTL", "3600")),
+    intel_max_age=int(os.environ.get("INTEL_MAX_AGE_SEC", "14400")),
     intel_boost=0.5, intel_min_momentum=-50)
 
 ALLOWED = {("pairs",), ("ticker",), ("ohlc",), ("orderbook",), ("workspace", "create"), ("workspace", "list"),
@@ -163,17 +164,28 @@ class Sniper:
         for c in s.info: s.db.execute("insert or ignore into seen values(?,?)", (c, 0 if first else t))     # everything on day one is old
         s.db.commit(); s.new = {x[0] for x in s.db.execute("select pair from seen where first>?", (t - s.r["new_hours"] * 3600,))} & set(s.info) - NOT_MEME
         s.load_intel()
+    def paper_intel_allowed(s):
+        """Paper may use intel. Live mode never does. INTEL_LIVE_ENABLED is hard-false."""
+        if intel.INTEL_LIVE_ENABLED: return False
+        return os.environ.get("TRADE_MODE", "both") != "live"
     def load_intel(s, force=False):
-        if not s.r.get("intel"): s.intel, s.intel_err = None, None; return None
+        if not s.r.get("intel") or not s.paper_intel_allowed():
+            s.intel, s.intel_err = None, None; return None
         try:
             if s.intel_load: snap, err = s.intel_load(force=force)
             else: snap, err = intel.snapshot(s.data, force=force)
         except Exception as e: snap, err = intel.load_cache(s.data), f"AutoSnipe intel unavailable: {e}"
         s.intel_err = err
         if snap and s.now() - (snap.get("fetched_at") or 0) <= s.r["intel_ttl"]:
+            fresh = intel.apply_freshness(snap, s.now(), s.r.get("intel_max_age"))
+            if not fresh or fresh.get("missing"):
+                s.intel = None
+                s.intel_err = "AutoSnipe intel missing: no rows inside INTEL_MAX_AGE_SEC"
+                s.say("WARNING: AutoSnipe intel is missing or stale. Paper trading continues without a trending signal.")
+                return None
             names = set(s.info) | {{"XDG": "DOGE", "XBT": "BTC"}.get(c, c) for c in s.info}
-            mapped = intel.map_to_kraken(snap.get("tokens") or [], {c + "/USD": {"status": "online"} for c in names})
-            s.intel = dict(snap, tokens=mapped, by_symbol=intel.by_symbol(mapped))
+            mapped = intel.map_to_kraken(fresh.get("tokens") or [], {c + "/USD": {"status": "online"} for c in names})
+            s.intel = dict(fresh, tokens=mapped, by_symbol=intel.by_symbol(mapped))
         else:
             s.intel = None
             if snap: s.intel_err = s.intel_err or "trending cache is older than the watch-list TTL"
@@ -189,9 +201,9 @@ class Sniper:
             if tok.get("kraken_listed") and listed in s.info and listed not in NOT_MEME and c not in NOT_MEME:
                 out.append(listed if listed in s.info else c)
         return out
-    def coins(s):
+    def coins(s, use_intel=True):
         base = [c for c in COINS if c in s.info] + sorted(s.new - set(COINS))
-        extra = [c for c in s.intel_coins() if c not in base]
+        extra = [c for c in s.intel_coins() if c not in base] if use_intel and s.paper_intel_allowed() else []
         return base + extra
 
     def tickers(s, coins):
@@ -223,14 +235,14 @@ class Sniper:
     def look(s, coin, tick, eq, risk):
         """Every check between a signal and an order. Returns (plan, None) or (None, reason)."""
         r, new = s.r, coin in s.new
-        rules, tip = dict(r), s.intel_for(coin)
+        rules, tip = dict(r), (s.intel_for(coin) if s.paper_intel_allowed() else None)
         if r.get("intel_score") and tip and tip.get("kraken_listed"):
             rules["vol_x"] = max(1.5, r["vol_x"] - r["intel_boost"] * max(0, 11 - (tip.get("rank") or 11)) / 10)
         ok, f = signal(s.bars(coin), new, rules)
         if not ok: return None, f
-        if r.get("intel_score") and r.get("intel_filter") and not (tip and tip.get("kraken_listed")):
+        if s.intel and r.get("intel_score") and r.get("intel_filter") and not (tip and tip.get("kraken_listed")):
             return None, "not on the AutoSnipe trending list"
-        if r.get("intel_score") and tip and tip.get("momentum") is not None and tip["momentum"] < r["intel_min_momentum"]:
+        if s.intel and r.get("intel_score") and tip and tip.get("momentum") is not None and tip["momentum"] < r["intel_min_momentum"]:
             return None, f"trending momentum {tip['momentum']:.1f}% is too weak"
         if s.now() - f["time"] > 3 * r["bar"] * 60: return None, "the last bar is old"
         bid, ask = float(tick["bid_price"]), float(tick["ask_price"]); mid = (bid + ask) / 2; spread = (ask - bid) / mid
@@ -249,7 +261,12 @@ class Sniper:
         if tip:
             note = {k: tip.get(k) for k in ("rank", "rank_index", "symbol", "name", "chain", "token_address", "price", "price_change_pct",
                                             "volume", "liquidity", "market_cap", "holders", "age_seconds", "momentum", "has_social",
-                                            "mint_authority", "freeze_authority", "lp_burn", "chain_scam", "kraken_pair")}
+                                            "mint_authority", "freeze_authority", "lp_burn", "chain_scam", "kraken_pair",
+                                            "last_updated")}
+            if s.intel: note["snapshot_age_sec"] = s.intel.get("snapshot_age_sec")
+            if tip.get("last_updated") is not None:
+                ts = intel.observed_at(tip, (s.intel or {}).get("fetched_at"))
+                note["token_age_sec"] = (s.now() - ts) if ts is not None else None
         return dict(coin=coin, kind="new listing" if new else "breakout", qty=qty, ask=ask, stop=stop, target=target, gap=gap, vol_x=f["vol_x"], places=int(i["pair_decimals"]), intel=note), None
 
     @staticmethod

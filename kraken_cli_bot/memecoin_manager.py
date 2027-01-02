@@ -62,9 +62,14 @@ class Manager(m.Sniper):
         except FileNotFoundError: w = {}
         return set(w.get("add", [])), set(w.get("remove", []))
 
-    def coins(s):
+    def coins(s, use_intel=True):
         add, remove = s.watch()
-        return [c for c in super().coins() if c not in remove] + sorted(c for c in add - set(super().coins()) if c in s.info)
+        base = super().coins(use_intel=use_intel)
+        return [c for c in base if c not in remove] + sorted(c for c in add - set(base) if c in s.info)
+
+    def live_coins(s):
+        """Live leg never sees AutoSnipe watch-list additions."""
+        return s.coins(use_intel=False)
 
     def change(s, what, names):
         add, remove = s.watch()
@@ -106,13 +111,13 @@ class Manager(m.Sniper):
                 s.pairs()
                 while s.now() < end:
                     if s.file("QUIT").exists() or s.killed(): break
-                    live_bot.step(s.coins()); s.beat(); time.sleep(15)
+                    live_bot.step(s.live_coins()); s.beat(); time.sleep(15)
             else:
                 if live_bot:
                     orig = s.step
                     def both(act=True):
                         n = orig(act)
-                        if act: live_bot.step(s.coins())
+                        if act: live_bot.step(s.live_coins())
                         return n
                     s.step = both
                 s.run(minutes)
@@ -196,20 +201,29 @@ class Manager(m.Sniper):
         if err: s.say(err)
         if not snap:
             s.say("No trending intel yet. Try: intel refresh"); return
-        pairs = s.intel_pairs(); mapped = intel.map_to_kraken(snap.get("tokens") or [], pairs)
-        listed = [t for t in mapped if t.get("kraken_listed")]
+        pairs = s.intel_pairs()
+        fresh = intel.apply_freshness(snap, s.now())
+        mapped = intel.map_to_kraken(snap.get("tokens") or [], pairs)
+        listed = [t for t in intel.map_to_kraken((fresh or {}).get("tokens") or [], pairs) if t.get("kraken_listed")]
         age = int(s.now() - (snap.get("fetched_at") or 0))
-        s.say(f"AutoSnipe {snap.get('room')}  {len(mapped)} tokens  {len(listed)} on Kraken USD  cache {age}s old")
-        s.say(f"{'#':>3} {'sym':10} {'kraken':10} {'price':>12} {'vol':>10} {'liq':>10} {'holders':>8} {'mom5m':>7} flags")
+        s.say(f"AutoSnipe {snap.get('room')}  {len(mapped)} tokens  {fresh.get('fresh', 0) if fresh else 0} fresh  {len(listed)} fresh on Kraken USD  cache {age}s old  max age {intel.INTEL_MAX_AGE_SEC}s")
+        if fresh and fresh.get("missing"):
+            s.say("WARNING: no fresh AutoSnipe rows remain. Intel is missing data, not a sell signal.")
+        s.say(f"{'#':>3} {'sym':10} {'kraken':10} {'age_s':>8} {'price':>12} {'vol':>10} {'liq':>10} {'holders':>8} {'mom5m':>7} flags")
         for t in mapped:
             flags = []
+            ts = intel.observed_at(t, snap.get("fetched_at"))
+            token_age = int(s.now() - ts) if ts is not None else -1
+            if not intel.token_fresh(t, s.now(), snap.get("fetched_at")): flags.append("stale")
             if t.get("chain_scam") not in (0, None, -1): flags.append("scam")
             if t.get("mint_authority") not in (0, None): flags.append("mint")
             if t.get("freeze_authority") not in (0, None): flags.append("freeze")
             if t.get("has_social"): flags.append("social")
-            s.say(f"{t.get('rank') or 0:3} {(t.get('symbol') or '-'):10} {(t.get('kraken_pair') or '-'):10} {t.get('price') or 0:12.6g} {t.get('volume') or 0:10.4g} {t.get('liquidity') or 0:10.4g} {t.get('holders') or 0:8} {t.get('momentum') or 0:7.2f} {' '.join(flags)}")
-        if listed: s.say("Kraken: " + " ".join(t["symbol"] for t in listed))
-        else: s.say("None of the current trending tokens have a Kraken USD pair")
+            kr = t.get("kraken_pair") or "-"
+            s.say(f"{t.get('rank') or 0:3} {(t.get('symbol') or '-'):10} {kr:10} {token_age:8} {t.get('price') or 0:12.6g} {t.get('volume') or 0:10.4g} {t.get('liquidity') or 0:10.4g} {t.get('holders') or 0:8} {t.get('momentum') or 0:7.2f} {' '.join(flags)}")
+        if listed: s.say("Kraken fresh: " + " ".join(t["symbol"] for t in listed))
+        else: s.say("None of the fresh trending tokens have a Kraken USD pair")
+        s.say("INTEL_LIVE_ENABLED is hard-false. Live trading ignores AutoSnipe intel.")
         s.show_products([t["symbol"] for t in mapped if t.get("symbol")])
 
     def show_products(s, coins=None):

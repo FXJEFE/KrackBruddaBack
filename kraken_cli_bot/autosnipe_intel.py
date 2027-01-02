@@ -25,6 +25,11 @@ UA = "KrackBruddaBack-intel/1.0 (personal paper bot; +https://github.com/FXJEFE/
 MIN_INTERVAL = 60          # seconds between live fetches
 DEFAULT_TTL = 3600         # watch-list membership
 DEFAULT_CACHE_TTL = 300    # reuse a cache this fresh unless refresh is forced
+INTEL_MAX_AGE_SEC = int(os.environ.get("INTEL_MAX_AGE_SEC", "14400"))  # 4 hours
+FUTURE_SKEW_SEC = 60
+# Intentionally hard-false and not read from the environment. Live intel needs a
+# documented, authorized data-only API later. Setting INTEL_LIVE_ENABLED=1 does nothing.
+INTEL_LIVE_ENABLED = False
 CHAIN = {0: "solana"}
 
 
@@ -321,6 +326,42 @@ def public_pairs(fetch=_http):
             out[ws] = {"status": v.get("status") or "online", "lot_decimals": v.get("lot_decimals", 8),
                        "pair_decimals": v.get("pair_decimals", 6), "ordermin": v.get("ordermin", 0),
                        "costmin": v.get("costmin", 0)}
+    return out
+
+
+def observed_at(token, snapshot_time=None):
+    """Seconds for last_updated, or the snapshot time when last_updated is missing."""
+    raw = token.get("last_updated") if isinstance(token, dict) else None
+    n = _num(raw)
+    if n is None:
+        return _num(snapshot_time)
+    if n > 1e12:  # AutoSnipe sends milliseconds
+        n = n / 1000.0
+    return n
+
+
+def token_fresh(token, now, snapshot_time=None, max_age=None):
+    max_age = INTEL_MAX_AGE_SEC if max_age is None else max_age
+    ts = observed_at(token, snapshot_time)
+    if ts is None: return False
+    if ts > now + FUTURE_SKEW_SEC: return False
+    return (now - ts) <= max_age
+
+
+def apply_freshness(snap, now, max_age=None):
+    """Drop stale or future-dated rows. Empty after the filter means intel is missing."""
+    if not snap: return None
+    max_age = INTEL_MAX_AGE_SEC if max_age is None else max_age
+    snapshot_time = snap.get("fetched_at")
+    kept, dropped = [], []
+    for tok in snap.get("tokens") or []:
+        if token_fresh(tok, now, snapshot_time, max_age): kept.append(tok)
+        else: dropped.append(tok)
+    ages = [now - observed_at(t, snapshot_time) for t in (snap.get("tokens") or []) if observed_at(t, snapshot_time) is not None]
+    out = dict(snap, tokens=kept, dropped=len(dropped), fresh=len(kept),
+               max_age_sec=max_age, snapshot_age_sec=(now - snapshot_time) if snapshot_time else None,
+               oldest_age_sec=max(ages) if ages else None, newest_age_sec=min(ages) if ages else None)
+    out["missing"] = not kept
     return out
 
 

@@ -81,6 +81,8 @@ class WatchAndScore(unittest.TestCase):
         s.d = tempfile.TemporaryDirectory(); s.out = []
         snap = intel.parse_pairs(FIX)
         snap["fetched_at"] = s.t
+        for tok in snap["tokens"]:
+            tok["last_updated"] = s.t * 1000
         snap["tokens"] = intel.map_to_kraken(snap["tokens"], {c + "/USD": {"status": "online"} for c in s.f.coins})
         s.snap = snap
         s.old = m.KILL; m.KILL = Path(s.d.name) / "none"
@@ -131,6 +133,7 @@ class WatchAndScore(unittest.TestCase):
         s.assertEqual(saved["symbol"], "FARTCOIN")
         s.assertTrue(saved["kraken_pair"].endswith("/USD"))
         s.assertIn("rank", saved)
+        s.assertIn("snapshot_age_sec", saved)
 
     def test_boost_lowers_the_volume_bar_for_a_top_trend(s):
         bot = s.make(intel_score=1, intel_filter=0)
@@ -148,6 +151,116 @@ class WatchAndScore(unittest.TestCase):
                          rules={"intel": 1}, intel_load=boom)
         s.bot.pairs(); s.hot(); s.bot.step()
         s.assertEqual([t["coin"] for t in s.bot.open()], ["PEPE"])
+
+
+class Freshness(unittest.TestCase):
+    def test_stale_rows_are_dropped(s):
+        now = 1_800_000_000
+        snap = {"fetched_at": now, "tokens": [
+            {"symbol": "OLD", "last_updated": (now - 20_000) * 1000},
+            {"symbol": "NEW", "last_updated": (now - 60) * 1000},
+        ]}
+        out = intel.apply_freshness(snap, now, max_age=14400)
+        s.assertEqual([t["symbol"] for t in out["tokens"]], ["NEW"])
+        s.assertEqual(out["dropped"], 1)
+        s.assertFalse(out["missing"])
+
+    def test_future_timestamps_are_rejected(s):
+        now = 1_800_000_000
+        snap = {"fetched_at": now, "tokens": [
+            {"symbol": "FUTURE", "last_updated": (now + 120) * 1000},
+            {"symbol": "OK", "last_updated": (now + 30) * 1000},
+        ]}
+        out = intel.apply_freshness(snap, now, max_age=14400)
+        s.assertEqual([t["symbol"] for t in out["tokens"]], ["OK"])
+
+    def test_missing_last_updated_uses_snapshot_time(s):
+        now = 1_800_000_000
+        snap = {"fetched_at": now - 100, "tokens": [{"symbol": "NOS"}]}
+        out = intel.apply_freshness(snap, now, max_age=14400)
+        s.assertEqual(out["fresh"], 1)
+        old = {"fetched_at": now - 20_000, "tokens": [{"symbol": "NOS"}]}
+        s.assertTrue(intel.apply_freshness(old, now, max_age=14400)["missing"])
+
+    def test_empty_after_filter_is_missing_not_a_signal(s):
+        now = 1_800_000_000
+        snap = intel.parse_pairs(FIX)
+        snap["fetched_at"] = now
+        out = intel.apply_freshness(snap, now, max_age=14400)
+        s.assertTrue(out["missing"])
+        s.assertEqual(out["tokens"], [])
+
+    def test_stale_snapshot_does_not_change_paper_watch_or_score(s):
+        t = T0 + 5
+        f = Fake(coins=("BTC", "PEPE", "WIF", "DOGE", "FARTCOIN", "USELESS"))
+        d = tempfile.TemporaryDirectory(); out = []
+        snap = intel.parse_pairs(FIX); snap["fetched_at"] = t
+        snap["tokens"] = intel.map_to_kraken(snap["tokens"], {c + "/USD": {"status": "online"} for c in f.coins})
+        bot = m.Sniper(f, lambda: t, lambda c: None, 0, d.name, lambda *a: out.append(" ".join(map(str, a))),
+                       rules={"intel": 1, "intel_score": 1, "intel_filter": 1}, intel_load=FakeIntel(snap))
+        old = m.KILL; m.KILL = Path(d.name) / "none"
+        try:
+            bot.pairs()
+            s.assertIsNone(bot.intel)
+            s.assertNotIn("USELESS", bot.coins())
+            s.assertTrue(any("missing or stale" in x for x in out))
+            f.b["PEPE"] = bars(last=UP, end=t // 300 * 300); f.px["PEPE"] = 1.02
+            bot.step()
+            s.assertEqual([x["coin"] for x in bot.open()], ["PEPE"])  # filter did not treat missing intel as a veto
+        finally:
+            bot.db.close(); d.cleanup(); m.KILL = old
+
+
+class LiveIsolation(unittest.TestCase):
+    def test_intel_live_flag_is_hard_false(s):
+        s.assertFalse(intel.INTEL_LIVE_ENABLED)
+        os.environ["INTEL_LIVE_ENABLED"] = "1"
+        try: s.assertFalse(intel.INTEL_LIVE_ENABLED)
+        finally: del os.environ["INTEL_LIVE_ENABLED"]
+
+    def test_live_mode_does_not_add_intel_coins_or_score(s):
+        t = T0 + 5
+        f = Fake(coins=("BTC", "PEPE", "WIF", "DOGE", "USELESS"))
+        d = tempfile.TemporaryDirectory(); out = []
+        snap = intel.parse_pairs(FIX); snap["fetched_at"] = t
+        for tok in snap["tokens"]: tok["last_updated"] = t * 1000
+        snap["tokens"] = intel.map_to_kraken(snap["tokens"], {c + "/USD": {"status": "online"} for c in f.coins})
+        old_mode = os.environ.get("TRADE_MODE"); os.environ["TRADE_MODE"] = "live"
+        bot = m.Sniper(f, lambda: t, lambda c: None, 0, d.name, lambda *a: out.append(" ".join(map(str, a))),
+                       rules={"intel": 1, "intel_score": 1, "intel_filter": 1}, intel_load=FakeIntel(snap))
+        old = m.KILL; m.KILL = Path(d.name) / "none"
+        try:
+            bot.pairs()
+            s.assertIsNone(bot.intel)
+            s.assertNotIn("USELESS", bot.coins())
+            f.b["PEPE"] = bars(last=UP, end=t // 300 * 300); f.px["PEPE"] = 1.02
+            bot.step()
+            s.assertEqual([x["coin"] for x in bot.open()], ["PEPE"])
+        finally:
+            bot.db.close(); d.cleanup(); m.KILL = old
+            if old_mode is None: os.environ.pop("TRADE_MODE", None)
+            else: os.environ["TRADE_MODE"] = old_mode
+
+    def test_both_mode_live_leg_ignores_intel_watch_list(s):
+        import memecoin_manager as mm
+        t = T0 + 5
+        f = Fake(coins=("BTC", "PEPE", "WIF", "DOGE", "USELESS"))
+        d = tempfile.TemporaryDirectory()
+        snap = intel.parse_pairs(FIX); snap["fetched_at"] = t
+        for tok in snap["tokens"]: tok["last_updated"] = t * 1000
+        snap["tokens"] = intel.map_to_kraken(snap["tokens"], {c + "/USD": {"status": "online"} for c in f.coins})
+        old_mode = os.environ.get("TRADE_MODE"); os.environ["TRADE_MODE"] = "both"
+        mgr = mm.Manager(f, now=lambda: t, check=lambda c: None, rest=0, data=d.name, say=lambda *a: None,
+                         rules={"intel": 1}, intel_load=FakeIntel(snap))
+        old = m.KILL; m.KILL = Path(d.name) / "none"
+        try:
+            mgr.pairs()
+            s.assertIn("USELESS", mgr.coins())
+            s.assertNotIn("USELESS", mgr.live_coins())
+        finally:
+            mgr.db.close(); d.cleanup(); m.KILL = old
+            if old_mode is None: os.environ.pop("TRADE_MODE", None)
+            else: os.environ["TRADE_MODE"] = old_mode
 
 
 class CacheAndSoftFail(unittest.TestCase):
