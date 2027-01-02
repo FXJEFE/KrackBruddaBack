@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+data/
+*.sqlite
+.venv/
+fxjefe/
+.env
+.env.local
